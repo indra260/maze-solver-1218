@@ -1,269 +1,457 @@
 import os
 
-# Table for bytes.translate when building a row bitmask: '#' becomes the
-# character '0' and every other byte becomes '1', so int(row, 2) is a
-# bitmask of the row's open cells.
-_bits = bytearray(b"1" * 256)
-_bits[35] = 48
-BIT_TABLE = bytes(_bits)
+# Maze shortest-path solver.
+# Strategy: prove the Manhattan bound when structure allows (straight / L
+# shortcuts, then a bitmask sweep that counts "away" steps: a path of length
+# manhattan + 2k has exactly k steps that increase the distance to E, and the
+# set of cells reachable with <= k away steps is a toward-closure of the
+# previous set dilated by one away step).  Otherwise fall back to a
+# bidirectional BFS that always expands the smaller frontier, with a lean
+# corridor walk when a frontier is a single cell.
+
+TAB = bytes(0 if i in (35, 10) else 255 for i in range(256))
+T01 = bytes(48 if i == 35 else 49 for i in range(256))
 
 
-def monotone(chunk, sr, sc, er, ec, stride, cols):
-    """True when a shortest-possible (Manhattan-length) path exists.
+def sweep(m, rows_n, width, sr, sc, er, ec, man, dens):
+    """Return exact answer via away-step sweeps, or None if inconclusive."""
+    if dens > 0.46:
+        return None
+    kmax = 8 if 0.30 < dens <= 0.34 else 5
+    rows = m.split(b"\n")
+    # Reflect so S is above-left of E; toward steps then go down/right
+    # except in the margin strips beyond E's row/column.
+    if sr > er:
+        rows = rows[::-1]
+        sr = rows_n - 1 - sr
+        er = rows_n - 1 - er
+    flip_cols = sc > ec
+    if flip_cols:
+        sc = width - 1 - sc
+        ec = width - 1 - ec
+    # A path with <= kmax away steps never leaves the S-E rectangle
+    # expanded by kmax, so restrict the sweep to that region.
+    r0 = sr - kmax
+    if r0 < 0:
+        r0 = 0
+    r1 = er + kmax
+    if r1 > rows_n - 1:
+        r1 = rows_n - 1
+    c0 = sc - kmax
+    if c0 < 0:
+        c0 = 0
+    c1 = ec + kmax
+    if c1 > width - 1:
+        c1 = width - 1
+    rw = c1 - c0 + 1
+    eri = er - r0
+    eci = ec - c0
+    sri = sr - r0
+    sci = sc - c0
+    open_masks = []
+    jump_r = []
+    jump_l = []
+    for r in range(r0, r1 + 1):
+        seg = rows[r][::-1] if flip_cols else rows[r]
+        seg = seg[c0:c1 + 1]
+        o = int(seg.translate(T01), 2)
+        open_masks.append(o)
+        jump_r.append([o])
+        jump_l.append([o])
+    ecbit = 1 << (rw - 1 - eci)
+    left_mask = ((1 << rw) - 1) ^ ((1 << (rw - 1 - eci)) - 1)
+    right_mask = (1 << (rw - eci)) - 1
+    nrows = r1 - r0 + 1
 
-    Such a path only ever moves toward the goal row and goal column, so
-    reachability can be propagated one row at a time as a bitmask over
-    columns (bit cols-1-c stands for column c).  Within a row the
-    reachable set spreads in the goal-column direction through open
-    cells; that one-directional closure is computed by doubling: after
-    the step of size k the set holds every cell reachable within
-    2k-1 horizontal moves, where the mask m tracks cells whose k cells
-    behind them (against the spread direction) are all open, so a
-    doubling step never jumps over a wall.
-    """
-    right = ec > sc
-    reach = 1 << (cols - 1 - sc)
-    r = sr
-    while True:
-        open_mask = int(chunk[r * stride:r * stride + cols].translate(BIT_TABLE), 2)
-        x = reach & open_mask
-        if not x:
-            return False
-        m = open_mask
-        k = 1
-        while k < cols:
-            if right:
-                x |= m & (x >> k)
-                m &= m >> k
-            else:
-                x |= m & (x << k)
-                m &= m << k
-            k <<= 1
-            if x == open_mask:
-                break
-        if r == er:
-            return (x >> (cols - 1 - ec)) & 1 == 1
-        reach = x
-        r += 1 if er > sr else -1
-
-
-def solve(chunk):
-    """Shortest S->E path length in one maze (bytes), or -1."""
-    start = chunk.find(b"S")
-    goal = chunk.find(b"E")
-    nl = chunk.find(b"\n")
-    cols = nl if nl >= 0 else len(chunk)
-    stride = cols + 1
-    sr, sc = divmod(start, stride)
-    er, ec = divmod(goal, stride)
-    manhattan = abs(sr - er) + abs(sc - ec)
-    if manhattan == 1:
-        return 1
-
-    # Cheap exact shortcuts first: a straight run, or an L made of one
-    # horizontal and one vertical run, has Manhattan length and is
-    # therefore optimal.  The scans are C memchr over at most
-    # 2 * manhattan bytes, and they settle open grids and pillar
-    # lattices without touching the rest of the maze.
-    if manhattan >= 8:
-        lo_c, hi_c = (sc, ec) if sc < ec else (ec, sc)
-        lo_r, hi_r = (sr, er) if sr < er else (er, sr)
-        h_sr = chunk.find(b"#", sr * stride + lo_c, sr * stride + hi_c + 1) < 0
-        if sr == er:
-            if h_sr:
-                return manhattan
-        elif sc == ec:
-            if chunk[lo_r * stride + sc:hi_r * stride + sc + 1:stride].find(b"#") < 0:
-                return manhattan
-        else:
-            v_ec = chunk[lo_r * stride + ec:hi_r * stride + ec + 1:stride].find(b"#") < 0
-            if h_sr and v_ec:
-                return manhattan
-            v_sc = chunk[lo_r * stride + sc:hi_r * stride + sc + 1:stride].find(b"#") < 0
-            h_er = chunk.find(b"#", er * stride + lo_c, er * stride + hi_c + 1) < 0
-            if v_sc and h_er:
-                return manhattan
-
-    walls = chunk.count(b"#")
-    if not walls:
-        return manhattan
-    rows = (len(chunk) + 1) // stride
-    # On a sparse large maze a monotone path usually exists (it does
-    # with high probability up to about a quarter walls), and the
-    # bitmask sweep finds it for a small fraction of a cell-by-cell
-    # search.  When it does not exist the sweep dies early or costs
-    # about a millisecond, and the search below takes over.
-    if walls * 3 <= rows * cols and manhattan >= 40 and rows * cols >= 10000:
-        if sr != er and sc != ec and monotone(chunk, sr, sc, er, ec, stride, cols):
-            return manhattan
-
-    # Flat grid with a padding row of walls above and below.  The
-    # newline ending each row is itself a blocked cell, so stepping
-    # +-1 or +-stride from any cell never wraps around an edge and
-    # never leaves the list: no bounds checks in the search.
-    # Cell values: 46 '.' open, 35 '#' / 10 '\n' blocked, 2 reached
-    # from S, 3 reached from E.
-    grid = bytearray(b"#" * stride)
-    grid += chunk
-    grid += b"#" * stride
-    # A list of ints indexes a little faster than a bytearray, which
-    # pays off when the search visits much of a large maze; on a dense
-    # maze the reached region is usually tiny and the conversion would
-    # cost more than the search, so keep the bytearray there.
-    g = list(grid) if rows * cols >= 20000 and walls * 100 <= 52 * rows * cols else grid
-    start += stride
-    goal += stride
-    g[start] = 2
-    g[goal] = 3
-    front_a = [start]
-    front_b = [goal]
-    depth_a = 0
-    depth_b = 0
-
-    # Bidirectional breadth-first search, one whole level at a time,
-    # always expanding the smaller frontier.  After any sequence of
-    # level expansions with no contact, the true distance exceeds
-    # depth_a + depth_b (a path that short would put one of its cells
-    # in both reached regions), so the first step that touches the
-    # other side's region completes a shortest path.  Expanding the
-    # smaller frontier keeps the work near the smaller side: an
-    # enclosed start or goal exhausts its region quickly and proves
-    # -1 without flooding the whole grid.
-    while front_a and front_b:
-        if len(front_a) <= len(front_b):
-            front = front_a
-            mark = 2
-            other = 3
-            side_a = True
-        else:
-            front = front_b
-            mark = 3
-            other = 2
-            side_a = False
-
-        if len(front) == 1:
-            # Corridor walk: follow the unique open neighbour without
-            # building frontier lists.  This is the common case in
-            # serpentines and perfect mazes, where one side's frontier
-            # is a single cell for thousands of steps.
-            p = front[0]
-            depth = depth_a if side_a else depth_b
-            other_depth = depth_b if side_a else depth_a
-            steps = 0
-            nxt = -1
-            while steps < 512:
-                nxt = -1
-                branch = False
-                q = p - 1
-                v = g[q]
-                if v == 46:
-                    nxt = q
-                elif v == other:
-                    return depth + other_depth + 1
-                q = p + 1
-                v = g[q]
-                if v == 46:
-                    if nxt >= 0:
-                        branch = True
-                    else:
-                        nxt = q
-                elif v == other:
-                    return depth + other_depth + 1
-                if not branch:
-                    q = p - stride
-                    v = g[q]
-                    if v == 46:
-                        if nxt >= 0:
-                            branch = True
-                        else:
-                            nxt = q
-                    elif v == other:
-                        return depth + other_depth + 1
-                if not branch:
-                    q = p + stride
-                    v = g[q]
-                    if v == 46:
-                        if nxt >= 0:
-                            branch = True
-                        else:
-                            nxt = q
-                    elif v == other:
-                        return depth + other_depth + 1
-                if branch or nxt < 0:
+    def hclose(i, x):
+        # Horizontal toward-closure by doubling jumps; jump masks are built
+        # on demand per row and cached across away-step iterations.  A jump
+        # size that adds nothing proves larger jumps add nothing too.
+        x &= open_masks[i]
+        left = x & left_mask
+        right = x & right_mask
+        if left:
+            jr = jump_r[i]
+            idx = 0
+            st = 1
+            while st < rw:
+                if idx == len(jr):
+                    jr.append(jr[-1] & (jr[-1] >> (st >> 1)))
+                new = (left >> st) & jr[idx]
+                if not new & ~left:
                     break
-                g[nxt] = mark
-                p = nxt
-                depth += 1
-                steps += 1
-            if side_a:
-                depth_a = depth
-                front_a = [p] if nxt >= 0 else []
-            else:
-                depth_b = depth
-                front_b = [p] if nxt >= 0 else []
-            if steps:
-                continue
-            front = [p]
+                left |= new
+                idx += 1
+                st <<= 1
+        if right:
+            jl = jump_l[i]
+            idx = 0
+            st = 1
+            while st <= kmax:
+                if idx == len(jl):
+                    jl.append(jl[-1] & (jl[-1] << (st >> 1)))
+                new = (right << st) & jl[idx]
+                if not new & ~right:
+                    break
+                right |= new
+                idx += 1
+                st <<= 1
+        return ((left & left_mask) | (right & right_mask)) & open_masks[i]
 
-        # Expand several levels in a row while the frontier stays
-        # tiny; the side choice is revisited once it grows.
-        steps = 0
-        while front and steps < 64:
-            if side_a:
-                depth_a += 1
+    def closure(f):
+        prev = 0
+        for i in range(eri + 1):
+            x = f[i] | prev
+            if x:
+                x = hclose(i, x)
+                f[i] = x
+                prev = x
             else:
-                depth_b += 1
-            steps += 1
-            nxt = []
-            append = nxt.append
-            for p in front:
-                q = p - 1
-                v = g[q]
-                if v == 46:
-                    g[q] = mark
-                    append(q)
-                elif v == other:
-                    return depth_a + depth_b
-                q = p + 1
-                v = g[q]
-                if v == 46:
-                    g[q] = mark
-                    append(q)
-                elif v == other:
-                    return depth_a + depth_b
-                q = p - stride
-                v = g[q]
-                if v == 46:
-                    g[q] = mark
-                    append(q)
-                elif v == other:
-                    return depth_a + depth_b
-                q = p + stride
-                v = g[q]
-                if v == 46:
-                    g[q] = mark
-                    append(q)
-                elif v == other:
-                    return depth_a + depth_b
-            front = nxt
-            if len(front) > 4:
-                break
-        if side_a:
-            front_a = front
+                prev = 0
+        prev = 0
+        for i in range(nrows - 1, eri, -1):
+            x = f[i] | prev
+            if x:
+                x = hclose(i, x)
+                f[i] = x
+                prev = x
+            else:
+                prev = 0
+        if prev:
+            f[eri] = hclose(eri, f[eri] | prev)
+
+    def away(f):
+        g = [0] * nrows
+        for i in range(nrows):
+            x = f[i]
+            if x:
+                g[i] = x | ((x & left_mask) << 1) | ((x & right_mask) >> 1) \
+                    | ((x & ecbit) << 1) | ((x & ecbit) >> 1)
+        h = g[:]
+        for i in range(nrows):
+            x = f[i]
+            if not x:
+                continue
+            if i < eri:
+                if i:
+                    h[i - 1] |= x
+            elif i > eri:
+                if i < nrows - 1:
+                    h[i + 1] |= x
+            else:
+                if i:
+                    h[i - 1] |= x
+                if i < nrows - 1:
+                    h[i + 1] |= x
+        return [h[i] & open_masks[i] for i in range(nrows)]
+
+    f = [0] * nrows
+    f[sri] = 1 << (rw - 1 - sci)
+    for k in range(kmax + 1):
+        closure(f)
+        if f[eri] & ecbit:
+            return man + 2 * k
+        if k == kmax:
+            break
+        g = away(f)
+        if g == f:
+            return -1
+        f = g
+    return None
+
+
+def bidir(m, width, s, e, dens=0.0, budget=None, state=None):
+    st = width + 1
+    if state is None:
+        pad = b"\x00" * st
+        raw = pad + m.translate(TAB) + pad
+        # Dense mazes usually resolve in a tiny component: skip list build.
+        g = bytearray(raw) if dens > 0.52 else list(raw)
+        s += st
+        e += st
+        g[s] = 1
+        g[e] = 65
+        fa = [s]
+        fb = [e]
+        da = 0
+        db = 0
+    else:
+        g, fa, fb, da, db = state
+        if isinstance(g, bytearray) and len(g) > 30000:
+            g = list(g)
+    dirs = (1, st, -1, -st)
+    expanded = 0
+    while fa and fb:
+        if budget is not None and (expanded > budget
+                                   or min(len(fa), len(fb)) > 600):
+            return None, (g, fa, fb, da, db)
+        expanded += len(fa) if len(fa) <= len(fb) else len(fb)
+        if len(fa) <= len(fb):
+            # ---- side A ----
+            if len(fa) == 1 and da and len(fb) <= 8:
+                x = fa[0]
+                prev = -1
+                own = 0
+                for d in dirs:
+                    v = g[x + d]
+                    if 0 < v < 65:
+                        prev = x + d
+                        own += 1
+                if own == 1:
+                    di = dirs.index(x - prev)
+                    d = dirs[di]
+                    lft = dirs[(di - 1) & 3]
+                    rgt = dirs[(di + 1) & 3]
+                    steps = 0
+                    while steps < 48:
+                        n = x + d
+                        v = g[n]
+                        a = x + lft
+                        va = g[a]
+                        b = x + rgt
+                        vb = g[b]
+                        if v == 255 and not va and not vb:
+                            da += 1
+                            steps += 1
+                            x = n
+                            g[x] = 1 + (da & 63)
+                            continue
+                        if v > 64 and v != 255:
+                            return da + 1 + db - ((db - (v - 65)) & 63)
+                        if va > 64 and va != 255:
+                            return da + 1 + db - ((db - (va - 65)) & 63)
+                        if vb > 64 and vb != 255:
+                            return da + 1 + db - ((db - (vb - 65)) & 63)
+                        cnt = (v == 255) + (va == 255) + (vb == 255)
+                        if cnt != 1:
+                            break
+                        if (0 < v < 65) or (0 < va < 65) or (0 < vb < 65):
+                            break
+                        da += 1
+                        steps += 1
+                        if v == 255:
+                            x = n
+                        elif va == 255:
+                            x = a
+                            d, lft, rgt = lft, -d, d
+                        else:
+                            x = b
+                            d, lft, rgt = rgt, d, -d
+                        g[x] = 1 + (da & 63)
+                    else:
+                        fa = [x]
+                        continue
+                    if cnt == 0:
+                        return -1
+                    fa = [x]
+            da += 1
+            mark = 1 + (da & 63)
+            new = []
+            ap = new.append
+            for x in fa:
+                n = x - 1
+                v = g[n]
+                if v > 64:
+                    if v == 255:
+                        g[n] = mark
+                        ap(n)
+                    else:
+                        return da + db
+                n = x + 1
+                v = g[n]
+                if v > 64:
+                    if v == 255:
+                        g[n] = mark
+                        ap(n)
+                    else:
+                        return da + db
+                n = x - st
+                v = g[n]
+                if v > 64:
+                    if v == 255:
+                        g[n] = mark
+                        ap(n)
+                    else:
+                        return da + db
+                n = x + st
+                v = g[n]
+                if v > 64:
+                    if v == 255:
+                        g[n] = mark
+                        ap(n)
+                    else:
+                        return da + db
+            fa = new
         else:
-            front_b = front
+            # ---- side B ----
+            if len(fb) == 1 and db and len(fa) <= 8:
+                x = fb[0]
+                prev = -1
+                own = 0
+                for d in dirs:
+                    v = g[x + d]
+                    if v > 64 and v != 255:
+                        prev = x + d
+                        own += 1
+                if own == 1:
+                    di = dirs.index(x - prev)
+                    d = dirs[di]
+                    lft = dirs[(di - 1) & 3]
+                    rgt = dirs[(di + 1) & 3]
+                    steps = 0
+                    while steps < 48:
+                        n = x + d
+                        v = g[n]
+                        a = x + lft
+                        va = g[a]
+                        b = x + rgt
+                        vb = g[b]
+                        if v == 255 and not va and not vb:
+                            db += 1
+                            steps += 1
+                            x = n
+                            g[x] = 65 + (db & 63)
+                            continue
+                        if 0 < v < 65:
+                            return db + 1 + da - ((da - (v - 1)) & 63)
+                        if 0 < va < 65:
+                            return db + 1 + da - ((da - (va - 1)) & 63)
+                        if 0 < vb < 65:
+                            return db + 1 + da - ((da - (vb - 1)) & 63)
+                        cnt = (v == 255) + (va == 255) + (vb == 255)
+                        if cnt != 1:
+                            break
+                        if (v > 64 and v != 255) or (va > 64 and va != 255) \
+                                or (vb > 64 and vb != 255):
+                            break
+                        db += 1
+                        steps += 1
+                        if v == 255:
+                            x = n
+                        elif va == 255:
+                            x = a
+                            d, lft, rgt = lft, -d, d
+                        else:
+                            x = b
+                            d, lft, rgt = rgt, d, -d
+                        g[x] = 65 + (db & 63)
+                    else:
+                        fb = [x]
+                        continue
+                    if cnt == 0:
+                        return -1
+                    fb = [x]
+            db += 1
+            mark = 65 + (db & 63)
+            new = []
+            ap = new.append
+            for x in fb:
+                n = x - 1
+                v = g[n]
+                if v < 65:
+                    if v:
+                        return da + db
+                elif v == 255:
+                    g[n] = mark
+                    ap(n)
+                n = x + 1
+                v = g[n]
+                if v < 65:
+                    if v:
+                        return da + db
+                elif v == 255:
+                    g[n] = mark
+                    ap(n)
+                n = x - st
+                v = g[n]
+                if v < 65:
+                    if v:
+                        return da + db
+                elif v == 255:
+                    g[n] = mark
+                    ap(n)
+                n = x + st
+                v = g[n]
+                if v < 65:
+                    if v:
+                        return da + db
+                elif v == 255:
+                    g[n] = mark
+                    ap(n)
+            fb = new
     return -1
+
+
+def solve_maze(m):
+    width = m.find(b"\n")
+    if width < 0:
+        width = len(m)
+        rows_n = 1
+    else:
+        rows_n = (len(m) + 1) // (width + 1)
+    s = m.find(83)
+    e = m.find(69)
+    sr, sc = divmod(s, width + 1)
+    er, ec = divmod(e, width + 1)
+    man = abs(er - sr) + abs(ec - sc)
+    if man == 1:
+        return 1
+    # L-shaped monotone shortcuts, checked with C-speed byte scans.
+    lo_c = sc if sc < ec else ec
+    hi_c = ec if sc < ec else sc
+    lo_r = sr if sr < er else er
+    hi_r = er if sr < er else sr
+    stride = width + 1
+    row_s = m[sr * stride + lo_c:sr * stride + hi_c + 1]
+    row_e = m[er * stride + lo_c:er * stride + hi_c + 1]
+    col_s = m[sc + lo_r * stride:sc + (hi_r + 1) * stride:stride]
+    col_e = m[ec + lo_r * stride:ec + (hi_r + 1) * stride:stride]
+    if (35 not in row_s and 35 not in col_e) or \
+            (35 not in col_s and 35 not in row_e):
+        return man
+    cells = rows_n * width
+    dens = 0.0
+    if cells >= 12000:
+        # Density from contiguous chunks (strided sampling aliases with
+        # the alternating wall pattern of perfect mazes).
+        chunk = 1000
+        total = 0
+        walls = 0
+        for i in range(8):
+            off = (len(m) - chunk) * i // 7
+            seg = m[off:off + chunk]
+            walls += seg.count(35)
+            total += len(seg)
+        dens = walls / total
+        if man >= 40 and dens <= 0.46:
+            if dens > 0.30:
+                # Cheap probe first: small components and enclosed
+                # endpoints resolve here without paying for a sweep
+                # that cannot finish.
+                probe = bidir(m, width, s, e, 0.99, budget=800)
+                if not isinstance(probe, tuple):
+                    return probe
+                ans = sweep(m, rows_n, width, sr, sc, er, ec, man, dens)
+                if ans is not None:
+                    return ans
+                return bidir(m, width, s, e, dens, state=probe[1])
+            ans = sweep(m, rows_n, width, sr, sc, er, ec, man, dens)
+            if ans is not None:
+                return ans
+    return bidir(m, width, s, e, dens)
 
 
 def main():
     in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     name = os.listdir(in_dir)[0]
-    with open(in_dir + "/" + name, "rb") as fh:
+    with open(os.path.join(in_dir, name), "rb") as fh:
         data = fh.read()
-    answers = [str(solve(chunk)) for chunk in data.split(b"\n\n")]
-    with open(out_dir + "/" + name[:-3] + ".out", "w") as fh:
+    answers = [str(solve_maze(m)) for m in data.rstrip(b"\n").split(b"\n\n")]
+    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+    with open(os.path.join(out_dir, out_name), "w") as fh:
         fh.write("\n".join(answers) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()
