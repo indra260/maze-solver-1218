@@ -10,8 +10,9 @@ shortest 4-direction path from `S` to `E`, or `-1` when unreachable.
 
 ## How it works
 
-The solver first tries to prove the answer is at (or near) the Manhattan
-bound without touching most of the grid:
+The solver proves the answer at or near the Manhattan bound without
+touching most of the grid whenever the structure allows it, and only
+falls back to search when it must:
 
 - Straight and L-shaped monotone shortcuts, checked with C-speed byte
   scans.
@@ -19,18 +20,19 @@ bound without touching most of the grid:
   exactly `k` steps that increase the distance to `E`. The set of cells
   reachable with at most `k` away steps is the toward-closure of the
   previous set dilated by one away step, computed with per-row integer
-  bitmasks and doubling jumps, restricted to the S-E rectangle expanded
-  by the away-step budget.
-
-When structure does not allow that proof (perfect mazes, dense walls),
-it falls back to a bidirectional BFS that always expands the smaller
-frontier over a flat padded grid, with a lean corridor walk when a
-frontier is a single cell. Depth-coded visit marks keep first-contact
-answers exact even when one side races down a corridor.
-
-A small budgeted BFS probe runs before the sweep on denser grids so
-enclosed endpoints and tiny components resolve immediately, and its
-state is resumed if the sweep is inconclusive.
+  bitmasks and doubling jumps inside the S-E rectangle expanded by the
+  away-step budget. A stable set proves there is no path.
+- Interval-portal Dijkstra for mazes whose rows hold few open runs
+  (serpentines, wall lines, sparse connectors): portals sit at run
+  ends and overlap boundaries between neighbouring rows.
+- A room-graph bidirectional BFS for verified lattice mazes (perfect
+  and looped mazes): rooms are nodes, open corridors are edges of
+  length two, and a lone frontier walks corridors instead of queueing.
+- A budgeted BFS probe for dense grids, so enclosed endpoints and
+  tiny components resolve immediately.
+- A lean bidirectional BFS over a flat padded byte grid, expanding
+  the smaller frontier and walking single-cell frontiers down
+  corridors, as the exact fallback for everything else.
 
 ## Run
 
