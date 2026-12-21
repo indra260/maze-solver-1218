@@ -18,21 +18,30 @@ open runs per row) to the cheapest exact method that fits it:
 - A run-interval Dijkstra for mazes whose rows hold few open runs with
   few distinct endpoint columns — serpentines of any corridor width,
   wall lines, closed rooms. Critical points are the endpoint columns
-  inside each run; the search runs from both ends at once.
+  inside each run; the search runs from both ends at once. Runs are
+  extracted with `bytes.find` loops, and `heapq` is imported lazily
+  inside this solver, so runs that never need it skip its import cost.
 - An away-step sweep over row bitmasks: a path of length
   `manhattan + 2k` has exactly `k` steps that increase the distance
   to `E`, so the set of cells reachable with at most `k` away steps
   decides the answer. The toward-closure inside a row is an arithmetic
   fill, `(a & ~(a + s)) | s`, on the side facing `E`; a stable set
   proves there is no path. The away budget grows with wall density,
-  which covers twisting near-percolation grids.
+  which covers twisting near-percolation grids, and the closure only
+  scans the row band that can hold seeds.
 - A room-graph bidirectional BFS for verified perfect and looped
   lattices: rooms on one parity class are nodes, open corridors are
   edges of length two, and `S`/`E` in corridor or pillar cells attach
-  through a small local flood.
-- A budgeted bidirectional probe that resolves enclosed endpoints and
-  tiny components before any expensive sweep, and a lean bidirectional
-  cell BFS over a wall-padded grid as the exact fallback.
+  through a small local flood. Verification uses whole-join byte
+  scans with a fail-fast pre-check, and the BFS expands through a
+  neighbour-offset table indexed by adjacency mask, so it only
+  iterates edges that exist.
+- A whole-grid bitmask bidirectional BFS for small and medium grids
+  and for long twisting paths where the sweep budget ran out; a
+  budgeted bidirectional probe that resolves enclosed endpoints and
+  tiny components before any expensive sweep; and a lean bidirectional
+  cell BFS over the flat bytes (newlines as the guard column, one
+  signed distance array) as the exact fallback.
 
 ## Run
 
